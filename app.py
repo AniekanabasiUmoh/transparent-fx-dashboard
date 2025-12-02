@@ -3,7 +3,6 @@ import pandas as pd
 import requests
 import zipfile
 import io
-import time
 
 # --- 1. PAGE CONFIGURATION ---
 st.set_page_config(
@@ -48,49 +47,33 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- 3. THE ENGINE (Optimized with Progress Bar) ---
-@st.cache_resource(ttl=3600)
+# --- 3. THE ENGINE (Pure Data Logic) ---
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_all_cftc_data():
+    """Downloads and processes the raw CFTC files. No UI elements inside."""
     years = [2024, 2025]
     all_data = []
     headers = {"User-Agent": "Mozilla/5.0"}
     
-    # UI: Create a placeholder for the progress bar
-    progress_text = "Connecting to CFTC Server..."
-    my_bar = st.progress(0, text=progress_text)
-
-    for i, year in enumerate(years):
-        # Update Progress Bar
-        my_bar.progress((i / len(years)), text=f"Downloading {year} History (Please wait, big file)...")
-        
+    for year in years:
         url = f"https://www.cftc.gov/files/dea/history/dea_fut_xls_{year}.zip"
         try:
-            r = requests.get(url, headers=headers, timeout=60) # Increased timeout to 60s
+            r = requests.get(url, headers=headers, timeout=60)
             if r.status_code == 200:
                 z = zipfile.ZipFile(io.BytesIO(r.content))
                 file_name = z.namelist()[0]
-                
-                # Update Progress
-                my_bar.progress((i / len(years)) + 0.2, text=f"Parsing {year} Excel Data...")
-                
-                # Load Excel
                 df = pd.read_excel(z.open(file_name))
                 all_data.append(df)
-            else:
-                st.toast(f"Failed to download {year}", icon="⚠️")
-        except Exception as e:
-            st.toast(f"Connection Error {year}: {e}", icon="❌")
+        except:
+            continue # Skip if fail, try next year
 
-    my_bar.empty() # Clear the bar when done
-    
     if not all_data: return pd.DataFrame()
     return pd.concat(all_data)
 
 def normalize_columns(df):
-    """Smartly renames columns to standard names"""
     df.columns = df.columns.str.strip()
     
-    # Find columns by keyword (flexible search)
+    # Smart Search for Columns
     date_col = next((c for c in df.columns if "Date" in c and "YYYY" in c), None)
     if not date_col: date_col = next((c for c in df.columns if "Date" in c), None)
     
@@ -124,26 +107,25 @@ def process_asset(df, asset_name):
     for c in ['long', 'short', 'oi']:
         df[c] = pd.to_numeric(df[c], errors='coerce')
 
-    # Micro Killer (Keep Max OI per date)
+    # Micro Killer
     df = df.loc[df.groupby('date')['oi'].idxmax()]
 
-    # Calculate Metrics (UPPERCASE for Display)
+    # Calculate Metrics
     df['NET POSITIONS'] = df['long'] - df['short']
     df['CHANGE LONG'] = df['long'].diff()
     df['CHANGE SHORT'] = df['short'].diff()
     df['% LONG'] = (df['long'] / df['oi']) * 100
     df['% SHORT'] = (df['short'] / df['oi']) * 100
-    # Signal: Rank current net position against last 52 weeks
     df['Signal'] = df['NET POSITIONS'].rolling(52, min_periods=20).rank(pct=True) * 100
     
-    # Renaming for final table
+    # Rename
     df = df.rename(columns={'long': 'LONG', 'short': 'SHORT', 'date': 'DATE'})
     
     return df.sort_values('DATE', ascending=False)
 
 # --- 4. THE UI ---
 
-# Top Centered Layout
+# Header
 c1, c2, c3 = st.columns([1, 2, 1])
 with c2:
     st.title("💧 Transparent FX")
@@ -163,64 +145,59 @@ with c2:
 
 st.markdown("---")
 
-# Load Data
+# Main Loading Logic
 try:
-    full_data = load_all_cftc_data()
+    # We use st.spinner OUTSIDE the cached function
+    with st.spinner("Downloading latest COT data from CFTC... (This takes 10s)"):
+        full_data = load_all_cftc_data()
+        
     df = process_asset(full_data, asset_search)
 
     if not df.empty:
         latest = df.iloc[0]
         
-        # A. SUMMARY METRICS
+        # A. METRICS
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Net Bias", f"{latest['NET POSITIONS']:,.0f}", f"{latest['NET POSITIONS'] - df.iloc[1]['NET POSITIONS']:,.0f}")
+        m1.metric("Net Positions", f"{latest['NET POSITIONS']:,.0f}")
+        m2.metric("Weekly Change", f"{latest['NET POSITIONS'] - df.iloc[1]['NET POSITIONS']:,.0f}")
         
         sig = latest['Signal']
         if sig <= 10:
-            m2.error(f"OVERSOLD ({sig:.0f}%)")
+            m3.error(f"OVERSOLD ({sig:.0f}%)")
         elif sig >= 90:
-            m2.success(f"OVERBOUGHT ({sig:.0f}%)")
+            m3.success(f"OVERBOUGHT ({sig:.0f}%)")
         else:
-            m2.info(f"NEUTRAL ({sig:.0f}%)")
+            m3.info(f"NEUTRAL ({sig:.0f}%)")
             
-        m3.metric("Open Interest", f"{latest['oi']:,.0f}")
-        
-        # B. THE TABLE (Transparent FX Style)
+        m4.metric("Open Interest", f"{latest['oi']:,.0f}")
+
         st.markdown("<br>", unsafe_allow_html=True)
-        
+
+        # B. THE TABLE
         display_cols = ['DATE', 'LONG', 'SHORT', 'CHANGE LONG', 'CHANGE SHORT', '% LONG', '% SHORT', 'NET POSITIONS']
         table_df = df.head(15)[display_cols].copy()
-        
-        # Format Date
         table_df['DATE'] = table_df['DATE'].dt.strftime('%m/%d/%Y')
 
-        # Apply Styling
+        # Styles
         styler = table_df.style
-        
-        # Number Format
         styler.format("{:,.0f}", subset=['LONG', 'SHORT', 'CHANGE LONG', 'CHANGE SHORT', 'NET POSITIONS'])
         styler.format("{:.1f}%", subset=['% LONG', '% SHORT'])
         
-        # Heatmap Colors (The "Transparent FX" Look)
+        # Heatmap
         styler.background_gradient(subset=['NET POSITIONS'], cmap='RdYlGn', vmin=-50000, vmax=50000)
         styler.background_gradient(subset=['LONG'], cmap='Greens')
         styler.background_gradient(subset=['SHORT'], cmap='Reds')
-
-        # Center Alignment
         styler.set_properties(**{'text-align': 'center'})
 
-        # Render
         st.dataframe(
             styler,
             use_container_width=True,
             height=600,
-            column_config={
-                "DATE": st.column_config.TextColumn("Date"),
-            }
+            column_config={"DATE": st.column_config.TextColumn("Date")}
         )
 
     else:
-        st.info("Please wait... Downloading data.")
+        st.info("Waiting for data... If this takes too long, refresh.")
 
 except Exception as e:
     st.error(f"App Error: {e}")
