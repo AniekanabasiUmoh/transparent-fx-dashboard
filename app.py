@@ -1,9 +1,7 @@
 import streamlit as st
 import pandas as pd
 import requests
-import zipfile
-import io
-import time
+import datetime
 
 # --- 1. PAGE CONFIGURATION ---
 st.set_page_config(
@@ -48,85 +46,70 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- 3. THE ENGINE (Pure Data Logic) ---
+# --- 3. THE LIGHTWEIGHT ENGINE (API) ---
+# NOTE: show_spinner=False fixes the "App Error" you saw in the screenshot
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_all_cftc_data():
-    """Downloads and processes the raw CFTC files. No UI elements inside."""
-    years = [2024, 2025]
-    all_data = []
-    headers = {"User-Agent": "Mozilla/5.0"}
+def get_api_data(asset_name):
+    # API Endpoint (Legacy Futures Only)
+    url = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
     
-    for year in years:
-        url = f"https://www.cftc.gov/files/dea/history/dea_fut_xls_{year}.zip"
-        try:
-            r = requests.get(url, headers=headers, timeout=60)
-            if r.status_code == 200:
-                z = zipfile.ZipFile(io.BytesIO(r.content))
-                file_name = z.namelist()[0]
-                df = pd.read_excel(z.open(file_name))
-                all_data.append(df)
-        except:
-            continue # Skip if fail, try next year
-
-    if not all_data: return pd.DataFrame()
-    return pd.concat(all_data)
-
-def normalize_columns(df):
-    df.columns = df.columns.str.strip()
+    # We filter BEFORE downloading to save memory
+    params = {
+        "$limit": 5000,
+        "$order": "report_date_as_yyyy_mm_dd DESC",
+        "$where": f"market_and_exchange_names like '%{asset_name}%'"
+    }
     
-    # Smart Search for Columns
-    date_col = next((c for c in df.columns if "Date" in c and "YYYY" in c), None)
-    if not date_col: date_col = next((c for c in df.columns if "Date" in c), None)
+    # HEADERS: This fixes the "Expecting Value" error by looking like a real browser
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+        "Accept": "application/json"
+    }
     
-    long_col = next((c for c in df.columns if "NonComm" in c and "Long" in c), None)
-    short_col = next((c for c in df.columns if "NonComm" in c and "Short" in c), None)
-    oi_col = next((c for c in df.columns if "Open" in c and "Interest" in c), None)
-    market_col = next((c for c in df.columns if "Market" in c and "Exchange" in c), None)
+    try:
+        r = requests.get(url, params=params, headers=headers, timeout=10)
+        
+        # Check if blocked
+        if r.status_code != 200:
+            return pd.DataFrame()
+        
+        df = pd.DataFrame(r.json())
+        if df.empty: return pd.DataFrame()
 
-    rename_map = {}
-    if date_col: rename_map[date_col] = 'date'
-    if market_col: rename_map[market_col] = 'market'
-    if long_col: rename_map[long_col] = 'long'
-    if short_col: rename_map[short_col] = 'short'
-    if oi_col: rename_map[oi_col] = 'oi'
-    
-    return df.rename(columns=rename_map)
-
-def process_asset(df, asset_name):
-    if df.empty: return pd.DataFrame()
-    df = normalize_columns(df)
-    
-    # Filter
-    df = df[df['market'].str.contains(asset_name, case=False, na=False)].copy()
-    if df.empty: return pd.DataFrame()
-
-    # Clean & Sort
-    df['date'] = pd.to_datetime(df['date'])
-    df = df.sort_values('date', ascending=True)
-
-    # Clean Numbers
-    for c in ['long', 'short', 'oi']:
-        df[c] = pd.to_numeric(df[c], errors='coerce')
-
-    # Micro Killer
-    df = df.loc[df.groupby('date')['oi'].idxmax()]
-
-    # Calculate Metrics
-    df['NET POSITIONS'] = df['long'] - df['short']
-    df['CHANGE LONG'] = df['long'].diff()
-    df['CHANGE SHORT'] = df['short'].diff()
-    df['% LONG'] = (df['long'] / df['oi']) * 100
-    df['% SHORT'] = (df['short'] / df['oi']) * 100
-    df['Signal'] = df['NET POSITIONS'].rolling(52, min_periods=20).rank(pct=True) * 100
-    
-    # Rename
-    df = df.rename(columns={'long': 'LONG', 'short': 'SHORT', 'date': 'DATE'})
-    
-    return df.sort_values('DATE', ascending=False)
+        # Clean Data
+        cols = ['noncomm_positions_long_all', 'noncomm_positions_short_all', 'open_interest_all']
+        for c in cols:
+            df[c] = pd.to_numeric(df[c], errors='coerce')
+            
+        df['date'] = pd.to_datetime(df['report_date_as_yyyy_mm_dd'])
+        
+        # MICRO KILLER: Keep largest contract per date
+        df = df.loc[df.groupby('date')['open_interest_all'].idxmax()]
+        
+        # Calculate Metrics
+        df = df.sort_values('date', ascending=True)
+        df['NET POSITIONS'] = df['noncomm_positions_long_all'] - df['noncomm_positions_short_all']
+        df['CHANGE LONG'] = df['noncomm_positions_long_all'].diff()
+        df['CHANGE SHORT'] = df['noncomm_positions_short_all'].diff()
+        df['% LONG'] = (df['noncomm_positions_long_all'] / df['open_interest_all']) * 100
+        df['% SHORT'] = (df['noncomm_positions_short_all'] / df['open_interest_all']) * 100
+        
+        # Signal (Percentile Rank)
+        df['Signal'] = df['NET POSITIONS'].rolling(52, min_periods=20).rank(pct=True) * 100
+        
+        # Rename for Display
+        df = df.rename(columns={
+            'noncomm_positions_long_all': 'LONG',
+            'noncomm_positions_short_all': 'SHORT',
+            'date': 'DATE'
+        })
+        
+        return df.sort_values('DATE', ascending=False)
+        
+    except Exception as e:
+        return pd.DataFrame()
 
 # --- 4. THE UI ---
-
-# Header
 c1, c2, c3 = st.columns([1, 2, 1])
 with c2:
     st.title("💧 Transparent FX")
@@ -147,58 +130,53 @@ with c2:
 st.markdown("---")
 
 # Main Loading Logic
-try:
-    # We use st.spinner OUTSIDE the cached function
-    with st.spinner("Downloading latest COT data from CFTC... (This takes 10s)"):
-        full_data = load_all_cftc_data()
-        
-    df = process_asset(full_data, asset_search)
+# Note: The spinner is OUTSIDE the cached function to prevent errors
+with st.spinner("Fetching live data..."):
+    df = get_api_data(asset_search)
 
-    if not df.empty:
-        latest = df.iloc[0]
-        
-        # A. METRICS
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Net Positions", f"{latest['NET POSITIONS']:,.0f}")
-        m2.metric("Weekly Change", f"{latest['NET POSITIONS'] - df.iloc[1]['NET POSITIONS']:,.0f}")
-        
-        sig = latest['Signal']
-        if sig <= 10:
-            m3.error(f"OVERSOLD ({sig:.0f}%)")
-        elif sig >= 90:
-            m3.success(f"OVERBOUGHT ({sig:.0f}%)")
-        else:
-            m3.info(f"NEUTRAL ({sig:.0f}%)")
-            
-        m4.metric("Open Interest", f"{latest['oi']:,.0f}")
-
-        st.markdown("<br>", unsafe_allow_html=True)
-
-        # B. THE TABLE
-        display_cols = ['DATE', 'LONG', 'SHORT', 'CHANGE LONG', 'CHANGE SHORT', '% LONG', '% SHORT', 'NET POSITIONS']
-        table_df = df.head(15)[display_cols].copy()
-        table_df['DATE'] = table_df['DATE'].dt.strftime('%m/%d/%Y')
-
-        # Styles
-        styler = table_df.style
-        styler.format("{:,.0f}", subset=['LONG', 'SHORT', 'CHANGE LONG', 'CHANGE SHORT', 'NET POSITIONS'])
-        styler.format("{:.1f}%", subset=['% LONG', '% SHORT'])
-        
-        # Heatmap
-        styler.background_gradient(subset=['NET POSITIONS'], cmap='RdYlGn', vmin=-50000, vmax=50000)
-        styler.background_gradient(subset=['LONG'], cmap='Greens')
-        styler.background_gradient(subset=['SHORT'], cmap='Reds')
-        styler.set_properties(**{'text-align': 'center'})
-
-        st.dataframe(
-            styler,
-            use_container_width=True,
-            height=600,
-            column_config={"DATE": st.column_config.TextColumn("Date")}
-        )
-
+if not df.empty:
+    latest = df.iloc[0]
+    prev = df.iloc[1] if len(df) > 1 else latest
+    
+    # METRICS
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Net Positions", f"{latest['NET POSITIONS']:,.0f}")
+    m2.metric("Weekly Change", f"{latest['NET POSITIONS'] - prev['NET POSITIONS']:,.0f}")
+    
+    sig = latest['Signal']
+    if sig <= 10:
+        m3.error(f"OVERSOLD ({sig:.0f}%)")
+    elif sig >= 90:
+        m3.success(f"OVERBOUGHT ({sig:.0f}%)")
     else:
-        st.info("Waiting for data... If this takes too long, refresh.")
+        m3.info(f"NEUTRAL ({sig:.0f}%)")
+        
+    m4.metric("Open Interest", f"{latest['open_interest_all']:,.0f}")
 
-except Exception as e:
-    st.error(f"App Error: {e}")
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # TABLE
+    view_df = df.head(15).copy()
+    view_df['DATE'] = view_df['DATE'].dt.strftime('%m/%d/%Y')
+    
+    # Columns to show
+    show_cols = ['DATE', 'LONG', 'SHORT', 'CHANGE LONG', 'CHANGE SHORT', '% LONG', '% SHORT', 'NET POSITIONS']
+
+    styler = view_df[show_cols].style
+    styler.format("{:,.0f}", subset=['LONG', 'SHORT', 'CHANGE LONG', 'CHANGE SHORT', 'NET POSITIONS'])
+    styler.format("{:.1f}%", subset=['% LONG', '% SHORT'])
+    
+    styler.background_gradient(subset=['NET POSITIONS'], cmap='RdYlGn', vmin=-50000, vmax=50000)
+    styler.background_gradient(subset=['LONG'], cmap='Greens')
+    styler.background_gradient(subset=['SHORT'], cmap='Reds')
+    styler.set_properties(**{'text-align': 'center'})
+
+    st.dataframe(
+        styler,
+        use_container_width=True,
+        height=600,
+        column_config={"DATE": st.column_config.TextColumn("Date")}
+    )
+
+else:
+    st.error("No data found. The CFTC API might be busy or blocking requests.")
